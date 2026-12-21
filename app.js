@@ -122,10 +122,15 @@ function delLocal(b) {
 /* ---------------- 打开书 ---------------- */
 async function openBook(meta, resume) {
   let book;
+  if (S.opening) return; S.opening = true; toast('正在打开《' + meta.title + '》…');
   try {
     if (meta.local) book = LS.get('td.local', []).find(x => x.id === meta.id);
-    else { const r = await fetch(joinUrl(meta.base, meta.id + '/book.json')); if (!r.ok) throw 0; book = await r.json(); }
-  } catch { return toast('打开失败：书库不可达'); }
+    else {
+      const ctl = new AbortController(), tm = setTimeout(() => ctl.abort(), 45000);
+      const r = await fetch(joinUrl(meta.base, meta.id + '/book.json'), { signal: ctl.signal }); if (!r.ok) throw 0; book = await r.json(); clearTimeout(tm);
+    }
+  } catch { S.opening = false; return toast('打开失败：书库连接太慢或不可达，稍后重试'); }
+  S.opening = false;
   S.book = book; S.bookMeta = meta;
   const p = progOf(meta.key);
   $('#shelf').hidden = true; $('#reader').hidden = false;
