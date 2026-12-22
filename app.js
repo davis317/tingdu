@@ -37,6 +37,7 @@ const fmt = s => { s = Math.max(0, Math.round(s || 0)); const h = Math.floor(s /
   return (h ? h + ':' + String(m).padStart(2, '0') : m) + ':' + String(x).padStart(2, '0'); };
 function hue(str) { let h = 0; for (const c of str) h = (h * 31 + c.charCodeAt(0)) % 360; return h; }
 function coverStyle(title) { const h = hue(title); return `background:linear-gradient(155deg,hsl(${h} 45% 38%),hsl(${(h + 40) % 360} 50% 26%))`; }
+const sleep = ms => new Promise(r => setTimeout(r, ms));
 const joinUrl = (base, p) => base.replace(/\/?$/, '/') + p;
 function esc(s) { return s.replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
 
@@ -54,28 +55,48 @@ function initLibs() {
 async function resolvePointer() {
   const key = LS.get('td.key', '');
   if (!key) return;
-  try {
-    const r = await fetch('pointer.json?t=' + Date.now(), { cache: 'no-store' });
-    const p = await r.json();
-    const lib = p.base.replace(/\/$/, '') + '/' + key + '/';
-    S.libs = ['./library/', lib, ...LS.get('td.libs', []).filter(x => x !== lib)];
-  } catch (e) { /* 取不到就沿用已保存的书库地址 */ }
+  // 两个来源取较新的：GitHub 接口即时更新但有次数限制；Pages 上的副本要晚几分钟
+  const grab = async (u, opt) => {
+    const ctl = new AbortController(), tm = setTimeout(() => ctl.abort(), 6000);
+    try { const r = await fetch(u, { cache: 'no-store', signal: ctl.signal, ...opt }); if (!r.ok) return null; const p = await r.json(); return p && p.base ? p : null; }
+    catch (e) { return null; } finally { clearTimeout(tm); }
+  };
+  const ps = (await Promise.all([
+    grab('pointer.json?t=' + Date.now()),
+    grab('https://api.github.com/repos/davis317/tingdu/contents/pointer.json', { headers: { Accept: 'application/vnd.github.raw' } }),
+  ])).filter(Boolean).sort((a, b) => (a.updated < b.updated ? 1 : -1));
+  if (!ps.length) return; // 取不到就沿用已有地址
+  S.priv = ps[0].base.replace(/\/$/, '') + '/' + key + '/';
+  S.libs = ['./library/', S.priv, ...LS.get('td.libs', []).filter(x => x !== S.priv)];
 }
 async function loadBooks() {
   await resolvePointer();
   const out = [];
-  for (const base of S.libs) {
+  const load = async base => {
     try {
       const r = await fetch(joinUrl(base, 'index.json'), { cache: 'no-cache' });
-      if (!r.ok) continue;
-      for (const b of await r.json()) out.push({ ...b, base, key: base + '|' + b.id });
-    } catch (e) { /* 书库不可达就跳过 */ }
+      if (!r.ok) return false;
+      const priv = base === S.priv;
+      for (const b of await r.json()) out.push({ ...b, base, priv, key: (priv ? 'priv' : base) + '|' + b.id });
+      return true;
+    } catch (e) { return false; /* 书库不可达就跳过 */ }
+  };
+  for (const base of S.libs) {
+    if (await load(base) || base !== S.priv) continue;
+    for (let i = 0; i < 3; i++) { toast('正在连接书库…'); await sleep(3000); await resolvePointer(); if (await load(S.priv)) break; }
   }
   for (const b of LS.get('td.local', [])) out.push({ id: b.id, title: b.title, author: '本地导入', chapters: b.chapters.length, audio: false, local: true, key: 'local|' + b.id });
   S.books = out;
   renderShelf();
 }
-function progOf(key) { return LS.get('td.prog', {})[key]; }
+function progOf(key) {
+  const all = LS.get('td.prog', {});
+  if (all[key] || !key.startsWith('priv|')) return all[key];
+  // 旧版进度按书库地址存，地址一换就找不到；这里按书号找回最近的一条
+  const tail = '/|' + key.slice(5); let best;
+  for (const k in all) if (k.endsWith(tail) && !k.startsWith('./') && (!best || all[k].t > best.t)) best = all[k];
+  return best;
+}
 function saveProg() {
   if (!S.bookMeta) return;
   const p = LS.get('td.prog', {});
@@ -120,16 +141,42 @@ function delLocal(b) {
 }
 
 /* ---------------- 打开书 ---------------- */
+// 隧道单次传十几秒就会被掐断，大书有十几 MB → 分块并行下载，哪块断了只补哪块
+async function fetchBook(meta) {
+  const gzOk = typeof DecompressionStream !== 'undefined', url = joinUrl(meta.base, meta.id + '/book.json' + (gzOk ? '.gz' : '')), CH = 393216;
+  let got = 0, total = 0, shown = Date.now();
+  const part = async i => {
+    for (let k = 0; ; k++) {
+      const ctl = new AbortController(), tm = setTimeout(() => ctl.abort(), 20000);
+      try {
+        const r = await fetch(url, { headers: { Range: `bytes=${i * CH}-${(i + 1) * CH - 1}` }, signal: ctl.signal });
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        const buf = await r.arrayBuffer(), cr = /\/(\d+)$/.exec(r.headers.get('Content-Range') || '');
+        total = cr ? +cr[1] : buf.byteLength; got += buf.byteLength;
+        if (total > CH && Date.now() - shown > 1000) { shown = Date.now(); toast(`正在打开《${meta.title}》… ${Math.round(got / total * 100)}%`, 8000); }
+        return buf;
+      } catch (e) { if (k >= (i ? 4 : 1)) throw e; await sleep(800 * (k + 1)); } finally { clearTimeout(tm); }
+    }
+  };
+  const parts = [await part(0)], n = Math.ceil(total / CH); let next = 1;
+  await Promise.all([0, 1, 2, 3].map(async () => { while (next < n) { const i = next++; parts[i] = await part(i); } }));
+  const blob = new Blob(parts);
+  return JSON.parse(await (gzOk ? new Response(blob.stream().pipeThrough(new DecompressionStream('gzip'))).text() : blob.text()));
+}
 async function openBook(meta, resume) {
   let book;
-  if (S.opening) return; S.opening = true; toast('正在打开《' + meta.title + '》…');
+  if (S.opening) return; S.opening = true; toast('正在打开《' + meta.title + '》…', 6000);
   try {
     if (meta.local) book = LS.get('td.local', []).find(x => x.id === meta.id);
-    else {
-      const ctl = new AbortController(), tm = setTimeout(() => ctl.abort(), 45000);
-      const r = await fetch(joinUrl(meta.base, meta.id + '/book.json'), { signal: ctl.signal }); if (!r.ok) throw 0; book = await r.json(); clearTimeout(tm);
+    else for (let i = 0; ; i++) {
+      try { book = await fetchBook(meta); break; }
+      catch (e) {
+        if (!meta.priv || i >= 2) throw e;
+        toast('正在重新连接书库…', 6000); if (i) await sleep(3000);
+        await resolvePointer(); if (S.priv) meta.base = S.priv;
+      }
     }
-  } catch { S.opening = false; return toast('打开失败：书库连接太慢或不可达，稍后重试'); }
+  } catch { S.opening = false; return toast('打开失败：书库连不上，稍后重试'); }
   S.opening = false;
   S.book = book; S.bookMeta = meta;
   const p = progOf(meta.key);
@@ -217,7 +264,7 @@ function play() {
   S.playing = true; setPlayIcon(true);
   if (S.mode === 'audio') {
     audio.playbackRate = S.speed;
-    audio.play().catch(e => { S.playing = false; setPlayIcon(false); toast('无法播放：' + (e.message || e.name)); });
+    audio.play().catch(e => { if (S.reconn || e.name === 'AbortError') return; S.playing = false; setPlayIcon(false); toast('无法播放：' + (e.message || e.name)); });
   } else speakFrom(S.si);
   if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'playing';
 }
@@ -241,7 +288,21 @@ audio.addEventListener('timeupdate', () => {
 });
 audio.addEventListener('loadedmetadata', () => { if (S.mode === 'audio') $('#tTot').textContent = fmt(audio.duration); });
 audio.addEventListener('ended', () => { if (S.mode === 'audio') chapterEnded(); });
-audio.addEventListener('error', () => { if (S.mode === 'audio' && S.book) { toast('音频加载失败，改用手机朗读'); S.mode = 'tts'; $('#modeTag').textContent = '🔈 手机自带朗读（音频不可用）'; if (S.playing) speakFrom(S.si); } });
+let audioRetry = 0;
+audio.addEventListener('playing', () => { audioRetry = 0; });
+audio.addEventListener('error', async () => { if (S.mode === 'audio' && S.book) {
+  const meta = S.bookMeta, ci = S.ch, src = audio.src;
+  if (meta.priv && audioRetry < 3) {
+    const at = audio.currentTime || S.times[S.si] / 1000 || 0;
+    S.reconn = true; toast('正在重新连接书库…', 6000); if (audioRetry++) await sleep(3000);
+    await resolvePointer(); S.reconn = false;
+    if (S.bookMeta !== meta || S.ch !== ci || audio.src !== src) return; // 期间用户已切章或退出
+    if (S.priv) meta.base = S.priv;
+    audio.src = joinUrl(meta.base, (S.book.id || meta.id) + '/' + S.book.chapters[ci].audio); audio.playbackRate = S.speed;
+    audio.addEventListener('loadedmetadata', () => { audio.currentTime = at; }, { once: true });
+    audio.load(); if (S.playing) play();
+    return;
+  } toast('音频加载失败，改用手机朗读'); S.mode = 'tts'; $('#modeTag').textContent = '🔈 手机自带朗读（音频不可用）'; if (S.playing) speakFrom(S.si); } });
 
 function chapterEnded() {
   if (S.sleepEnd) { S.sleepEnd = false; setSleepLabel(); pause(); toast('已按定时在本章结束停止'); return; }

@@ -1,38 +1,60 @@
 #!/bin/bash
 # launchd 常驻：给私人书库(127.0.0.1:8765)开公网隧道，地址变化时写 pointer.json 并推送，页面据此自动找到书库。
-# 用 localhost.run（ssh，免账号；域名会定期轮换→本脚本持续盯日志更新 pointer）。
-# 旧方案 cloudflared 快速隧道 2026-11-30 被 429 限流且 launchd 反复重试会更糟，已弃用。
-cd /Users/heyangyu/.hermes/projects/tingdu || exit 1
+# 主通道 serveo（约 200KB/s）：每条约 12 分钟被断开且地址会变 → 用到 9 分钟就先开好下一条，新旧重叠，换地址不断线。
+# 备用 localhost.run（免费版限速，书基本打不开）：只在 serveo 开不出来时顶着，每 60 秒重试切回 serveo。
+# cloudflared 快速隧道 429 限流，不用。
+cd /Users/dv/workdata/projects/p1 || exit 1
 TOKEN=$(cat library-private/.token)
+CUR=""; KIND=""; T0=0; CURLOG=""; OLD=""; URL=""; PUSHED=""; NEXT=0; PUSH_AT=0; SEQ=0
+log() { echo "$(date '+%m-%d %H:%M:%S') $*"; }
+now() { date +%s; }
+alive() { [ -n "$1" ] && kill -0 "$1" 2>/dev/null; }
+trap 'for p in $CUR $OLD $NEW; do kill $p 2>/dev/null; done; exit 0' TERM INT
+
+url_in() { grep -aoE 'https://[a-z0-9.-]+\.(serveousercontent\.com|(app\.)?lhr\.life)' "$1" | tail -1; }
+reachable() { [ "$(curl -s -m 10 -o /dev/null -w '%{http_code}' "$1/$TOKEN/index.json")" = 200 ]; }
+
 publish() {  # $1 = 新地址
-  local URL="$1"
-  [ "$(cat private/tunnel_url.txt 2>/dev/null)" = "$URL" ] && return
-  curl -s -m 15 -o /dev/null -w "%{http_code}" "$URL/$TOKEN/index.json" | grep -q 200 || { echo "$(date) 新地址暂不通 $URL"; return; }
-  echo "$URL" > private/tunnel_url.txt
+  URL="$1"
   printf '{"base":"%s","updated":"%s"}' "$URL" "$(date '+%Y-%m-%dT%H:%M:%S')" > pointer.json
-  git add pointer.json && git commit -q -m "pointer: 隧道地址更新" && git -c http.proxy=socks5h://127.0.0.1:7897 push -q origin main && echo "$(date) pointer -> $URL" || echo "$(date) pointer push failed"
+  echo "$URL" > private/tunnel_url.txt
+  git commit -q -m "pointer: 隧道地址更新" pointer.json
+  PUSH_AT=0; push_now
 }
-SSH=""
-trap '[ -n "$SSH" ] && kill $SSH 2>/dev/null; exit 0' TERM INT
-while true; do
-  LOG=private/lhr.log; : > "$LOG"
-  # 2026-12-21 改用 serveo：localhost.run 免费版被限速到约 0.5KB/s（书打不开），serveo 实测约 200KB/s；serveo 连不上时轮流用 localhost.run 兜底
-  if [ "${N:-0}" -lt 3 ]; then
-    ssh -o StrictHostKeyChecking=no -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes \
-        -R 80:127.0.0.1:8765 serveo.net > "$LOG" 2>&1 &
-  else
-    ssh -o StrictHostKeyChecking=no -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes \
-        -R 80:127.0.0.1:8765 nokey@localhost.run > "$LOG" 2>&1 &
-    N=0
-  fi
-  SSH=$!; T0=$(date +%s)
-  while kill -0 $SSH 2>/dev/null; do
-    URL=$(grep -aoE 'https://[a-z0-9.-]+\.(serveousercontent\.com|(app\.)?lhr\.life)' "$LOG" | tail -1)
-    [ -z "$URL" ] && [ $(( $(date +%s) - T0 )) -gt 90 ] && { kill $SSH 2>/dev/null; break; }
-    [ -n "$URL" ] && publish "$URL"
-    sleep 20
+push_now() {  # 推送失败会一直重试（先代理后直连），否则手机拿到的是失效地址
+  [ "$PUSHED" = "$URL" ] && return
+  [ "$(now)" -lt "$PUSH_AT" ] && return
+  if git -c http.proxy=socks5h://127.0.0.1:7897 push -q origin main 2>/dev/null || git -c http.proxy= push -q origin main 2>/dev/null; then
+    PUSHED="$URL"; log "pointer -> $URL"
+  else PUSH_AT=$(( $(now) + 15 )); log "推送失败，15 秒后重试"; fi
+}
+
+open_tunnel() {  # $1 = 主机  $2 = 类型；能访问才算成功
+  SEQ=$(( (SEQ + 1) % 3 )); local L="private/tn$SEQ.log" U=""; : > "$L"
+  ssh -n -o StrictHostKeyChecking=no -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes \
+      -R 80:127.0.0.1:8765 "$1" > "$L" 2>&1 &
+  NEW=$!
+  for _ in $(seq 1 15); do
+    sleep 2; alive "$NEW" || break
+    U=$(url_in "$L"); [ -n "$U" ] && reachable "$U" && {
+      alive "$OLD" && kill "$OLD" 2>/dev/null
+      OLD="$CUR"; CUR="$NEW"; NEW=""; KIND="$2"; T0=$(now); CURLOG="$L"; publish "$U"; return 0; }
   done
-  N=$(( ${N:-0} + 1 ))
-  echo "$(date) 隧道断开，30 秒后重连"
-  sleep 30
+  kill "$NEW" 2>/dev/null; NEW=""; log "$2 通道没开成"; return 1
+}
+
+while true; do
+  t=$(now); want=0
+  if ! alive "$CUR"; then [ -n "$CUR" ] && log "$KIND 通道断开"; CUR=""; want=1
+  elif [ "$KIND" = slow ]; then want=1
+  elif [ $(( t - T0 )) -gt 540 ]; then want=1; fi
+  if [ $want = 1 ] && { [ -z "$CUR" ] || [ "$t" -ge "$NEXT" ]; }; then
+    if ! open_tunnel serveo.net fast; then
+      NEXT=$(( $(now) + 60 ))
+      alive "$CUR" || open_tunnel nokey@localhost.run slow
+    fi
+  fi
+  if [ "$KIND" = slow ] && alive "$CUR"; then U=$(url_in "$CURLOG"); [ -n "$U" ] && [ "$U" != "$URL" ] && reachable "$U" && publish "$U"; fi
+  push_now
+  sleep 5
 done
