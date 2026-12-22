@@ -178,6 +178,7 @@ async function openBook(meta, resume) {
     }
   } catch { S.opening = false; return toast('打开失败：书库连不上，稍后重试'); }
   S.opening = false;
+  for (const v of AC.values()) v.url && URL.revokeObjectURL(v.url); AC.clear(); // 缓存按章号存，换书必须清空
   S.book = book; S.bookMeta = meta;
   const p = progOf(meta.key);
   $('#shelf').hidden = true; $('#reader').hidden = false;
@@ -195,7 +196,7 @@ function loadChapter(ci, si = 0, autoplay = false) {
   const book = S.book; if (!book) return;
   ci = Math.max(0, Math.min(book.chapters.length - 1, ci));
   pause(true);
-  S.ch = ci; S.si = si;
+  S.ch = ci; S.si = si; S.resumeAt = null;
   const ch = book.chapters[ci];
   $('#rChap').textContent = ch.title || `第 ${ci + 1} 章`;
   const box = $('#text'); box.innerHTML = '';
@@ -214,9 +215,11 @@ function loadChapter(ci, si = 0, autoplay = false) {
   S.times = ch.audio && ch.times ? ch.times : null;
   S.mode = S.times ? 'audio' : 'tts';
   if (S.mode === 'audio') {
-    audio.src = joinUrl(S.bookMeta.base, S.book.id ? S.book.id + '/' + ch.audio : S.bookMeta.id + '/' + ch.audio);
+    const hit = AC.get(ci);
+    audio.src = hit && hit.blob ? (hit.url ||= URL.createObjectURL(hit.blob)) : audioUrl(ci);
     audio.playbackRate = S.speed; audio.preservesPitch = true;
     audio.load();
+    cacheAudio(ci);
   } else { audio.removeAttribute('src'); audio.load(); }
   $('#modeTag').textContent = S.mode === 'audio' ? '🎧 高质量有声版' : '🔈 手机自带朗读（本书暂无预生成音频）';
   setProg(0); $('#tCur').textContent = '0:00';
@@ -264,7 +267,7 @@ function play() {
   S.playing = true; setPlayIcon(true);
   if (S.mode === 'audio') {
     audio.playbackRate = S.speed;
-    audio.play().catch(e => { if (S.reconn || e.name === 'AbortError') return; S.playing = false; setPlayIcon(false); toast('无法播放：' + (e.message || e.name)); });
+    audio.play().catch(e => { if (S.reconn || e.name === 'AbortError' || (e.name === 'NotSupportedError' && S.bookMeta && S.bookMeta.priv)) return; /* 私人书库源失效交给重连恢复，保留「想播放」的意图 */ S.playing = false; setPlayIcon(false); toast('无法播放：' + (e.message || e.name)); });
   } else speakFrom(S.si);
   if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'playing';
 }
@@ -288,21 +291,85 @@ audio.addEventListener('timeupdate', () => {
 });
 audio.addEventListener('loadedmetadata', () => { if (S.mode === 'audio') $('#tTot').textContent = fmt(audio.duration); });
 audio.addEventListener('ended', () => { if (S.mode === 'audio') chapterEnded(); });
-let audioRetry = 0;
-audio.addEventListener('playing', () => { audioRetry = 0; });
-audio.addEventListener('error', async () => { if (S.mode === 'audio' && S.book) {
+/* 整章音频缓存：隧道地址会换、单次连接会被掐断，边下边播靠不住。
+   开播后后台把整章分块下进内存，下完无缝切到本地播放，并预取下一章；之后再断线也不受影响。 */
+const AC = new Map(); // 章号 -> { blob, url, p }
+window.__ac = { S, AC }; // 仅供自动化验收读取
+const audioUrl = ci => joinUrl(S.bookMeta.base, (S.book.id || S.bookMeta.id) + '/' + S.book.chapters[ci].audio);
+async function dlAudio(ci) {
+  const meta = S.bookMeta, CH = 524288; let parts = [], got = 0, total = 0;
+  for (;;) {
+    let buf, k = 0;
+    for (;; k++) {
+      if (S.bookMeta !== meta || (ci !== S.ch && ci !== S.ch + 1)) throw new Error('gone');
+      const ctl = new AbortController(), tm = setTimeout(() => ctl.abort(), 25000);
+      try {
+        const r = await fetch(audioUrl(ci), { headers: { Range: `bytes=${got}-${got + CH - 1}` }, signal: ctl.signal });
+        if (r.status !== 206 && r.status !== 200) throw new Error('HTTP ' + r.status);
+        buf = await r.arrayBuffer();
+        if (r.status === 200) { parts = [buf]; got = total = buf.byteLength; break; }
+        const cr = /\/(\d+)$/.exec(r.headers.get('Content-Range') || ''); total = cr ? +cr[1] : got + buf.byteLength;
+        parts.push(buf); got += buf.byteLength; break;
+      } catch (e) {
+        if (e.message === 'gone' || k >= 8) throw e;
+        await sleep(1500 * Math.min(k + 1, 4));
+        if (meta.priv) { await resolvePointer(); if (S.priv) meta.base = S.priv; }
+      } finally { clearTimeout(tm); }
+    }
+    if (got >= total) return new Blob(parts, { type: 'audio/mpeg' });
+  }
+}
+function cacheAudio(ci) {
+  for (const [k, v] of AC) if (k !== ci && k !== ci + 1) { v.url && URL.revokeObjectURL(v.url); AC.delete(k); }
+  const want = n => {
+    if (!S.book || n >= S.book.chapters.length || !S.book.chapters[n].audio) return Promise.resolve();
+    let e = AC.get(n); if (e && (e.blob || e.p)) return e.p || Promise.resolve();
+    e = { blob: null, url: null }; AC.set(n, e);
+    e.p = dlAudio(n).then(blob => { e.blob = blob; if (n === S.ch) swapToBlob(n); }).catch(() => { AC.delete(n); }).finally(() => { e.p = null; });
+    return e.p;
+  };
+  want(ci).then(() => { if (S.book && S.ch === ci && S.mode === 'audio') want(ci + 1); });
+}
+function swapToBlob(ci) {
+  const e = AC.get(ci); if (!e || !e.blob || S.ch !== ci || S.mode !== 'audio' || audio.src.startsWith('blob:')) return;
+  const at = audio.currentTime, was = !audio.paused; e.url ||= URL.createObjectURL(e.blob);
+  audio.src = e.url; audio.playbackRate = S.speed; resumeAfterLoad(at, was);
+  audio.load();
+}
+
+/* 断线恢复：错误事件 + 卡住检测（页面在后台时浏览器常常既不报错也不继续） */
+let audioRetry = 0, lastT = -1, lastAt = Date.now();
+audio.addEventListener('playing', () => { audioRetry = 0; if (S.resumeAt != null && Math.abs(audio.currentTime - S.resumeAt) < 3) S.resumeAt = null; });
+// 源加载成功后再回到原位置继续播；只留一个监听，位置只记第一次（失败的加载会把 currentTime 清零）
+function resumeAfterLoad(at, play) {
+  if (audio._rs) audio.removeEventListener('loadedmetadata', audio._rs);
+  audio._rs = () => { audio.removeEventListener('loadedmetadata', audio._rs); audio._rs = null; audio.currentTime = at; if (play && S.playing) audio.play().catch(() => {}); };
+  audio.addEventListener('loadedmetadata', audio._rs);
+}
+async function recoverAudio() {
+  if (S.reconn) return true; // 已有一次重连在进行，别重复触发，更不能因此判失败
+  if (!S.book || S.mode !== 'audio') return false;
+  if (audio.src.startsWith('blob:')) { if (S.playing && audio.paused) play(); return true; }
   const meta = S.bookMeta, ci = S.ch, src = audio.src;
-  if (meta.priv && audioRetry < 3) {
-    const at = audio.currentTime || S.times[S.si] / 1000 || 0;
-    S.reconn = true; toast('正在重新连接书库…', 6000); if (audioRetry++) await sleep(3000);
-    await resolvePointer(); S.reconn = false;
-    if (S.bookMeta !== meta || S.ch !== ci || audio.src !== src) return; // 期间用户已切章或退出
-    if (S.priv) meta.base = S.priv;
-    audio.src = joinUrl(meta.base, (S.book.id || meta.id) + '/' + S.book.chapters[ci].audio); audio.playbackRate = S.speed;
-    audio.addEventListener('loadedmetadata', () => { audio.currentTime = at; }, { once: true });
-    audio.load(); if (S.playing) play();
-    return;
-  } toast('音频加载失败，改用手机朗读'); S.mode = 'tts'; $('#modeTag').textContent = '🔈 手机自带朗读（音频不可用）'; if (S.playing) speakFrom(S.si); } });
+  if (S.resumeAt == null) S.resumeAt = audio.currentTime || S.times[S.si] / 1000 || 0;
+  S.reconn = true; toast('正在重新连接书库…', 6000);
+  try { if (meta.priv) { await resolvePointer(); if (S.priv) meta.base = S.priv; } } finally { S.reconn = false; }
+  if (S.bookMeta !== meta || S.ch !== ci || audio.src !== src) return true; // 期间用户已切章或退出，或缓存已接手
+  audio.src = audioUrl(ci); audio.playbackRate = S.speed; resumeAfterLoad(S.resumeAt, true);
+  audio.load();
+  return true;
+}
+audio.addEventListener('error', async () => {
+  if (S.mode !== 'audio' || !S.book) return;
+  // 通道断了会自己换地址，耐心重试约 2 分钟再放弃；期间别急着切到手机朗读
+  if (S.bookMeta.priv && audioRetry < 24) { await sleep(Math.min(1500 * ++audioRetry, 6000)); if (await recoverAudio()) return; }
+  toast('音频加载失败，改用手机朗读'); S.mode = 'tts'; $('#modeTag').textContent = '🔈 手机自带朗读（音频不可用）'; if (S.playing) speakFrom(S.si);
+});
+setInterval(() => {
+  if (!S.playing || S.mode !== 'audio' || !S.book || audio.ended || S.reconn) { lastAt = Date.now(); return; }
+  if (audio.currentTime !== lastT) { lastT = audio.currentTime; lastAt = Date.now(); return; }
+  if (Date.now() - lastAt > 8000) { lastAt = Date.now(); recoverAudio(); }
+}, 2000);
 
 function chapterEnded() {
   if (S.sleepEnd) { S.sleepEnd = false; setSleepLabel(); pause(); toast('已按定时在本章结束停止'); return; }

@@ -47,7 +47,7 @@ while true; do
   t=$(now); want=0
   if ! alive "$CUR"; then [ -n "$CUR" ] && log "$KIND 通道断开"; CUR=""; want=1
   elif [ "$KIND" = slow ]; then want=1
-  elif [ $(( t - T0 )) -gt 540 ]; then want=1; fi
+  elif [ $(( t - T0 )) -gt 420 ]; then want=1; fi
   if [ $want = 1 ] && { [ -z "$CUR" ] || [ "$t" -ge "$NEXT" ]; }; then
     if ! open_tunnel serveo.net fast; then
       NEXT=$(( $(now) + 60 ))
