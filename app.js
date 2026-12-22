@@ -196,7 +196,8 @@ function loadChapter(ci, si = 0, autoplay = false) {
   const book = S.book; if (!book) return;
   ci = Math.max(0, Math.min(book.chapters.length - 1, ci));
   pause(true);
-  S.ch = ci; S.si = si; S.resumeAt = null;
+  S.ch = ci; S.si = si; S.resumeAt = null; S.dur = 0; failSince = 0; audioRetry = 0;
+  if (audio._rs) { audio.removeEventListener('loadedmetadata', audio._rs); audio._rs = null; } // 上一章没完成的续播不能带到新章
   const ch = book.chapters[ci];
   $('#rChap').textContent = ch.title || `第 ${ci + 1} 章`;
   const box = $('#text'); box.innerHTML = '';
@@ -257,9 +258,13 @@ function sentenceAt(ms) {
   while (lo < hi) { const m = (lo + hi + 1) >> 1; if (t[m] <= ms) lo = m; else hi = m - 1; }
   return lo;
 }
+// 所有跳转都走这里：重连途中先记下目标位置，连上后再跳过去，否则会被续播位置覆盖
+function seekAudio(t) {
+  if (audio._rs || S.resumeAt != null) { S.resumeAt = t; highlight(sentenceAt(t * 1000)); } else audio.currentTime = t;
+}
 function seekSentence(i) {
   i = Math.max(0, Math.min(S.flat.length - 1, i));
-  if (S.mode === 'audio') { audio.currentTime = S.times[i] / 1000; highlight(i); }
+  if (S.mode === 'audio') { seekAudio(S.times[i] / 1000); highlight(i); }
   else { highlight(i); if (S.playing) speakFrom(i); }
 }
 function play() {
@@ -282,6 +287,7 @@ function toggle() { S.playing ? pause() : play(); }
 
 audio.addEventListener('timeupdate', () => {
   if (S.mode !== 'audio' || !S.times) return;
+  if (audio.readyState === 0 || audio._rs) return; // 换源/断线时浏览器会报一次 0 秒，不能当成真实进度
   const ms = audio.currentTime * 1000, i = sentenceAt(ms);
   if (i !== S.si) { highlight(i); }
   const d = audio.duration || 0;
@@ -289,7 +295,7 @@ audio.addEventListener('timeupdate', () => {
   if (Math.floor(audio.currentTime) % 5 === 0) saveProg();
   checkSleep();
 });
-audio.addEventListener('loadedmetadata', () => { if (S.mode === 'audio') $('#tTot').textContent = fmt(audio.duration); });
+audio.addEventListener('loadedmetadata', () => { S.dur = audio.duration; if (S.mode === 'audio') $('#tTot').textContent = fmt(audio.duration); });
 audio.addEventListener('ended', () => { if (S.mode === 'audio') chapterEnded(); });
 /* 整章音频缓存：隧道地址会换、单次连接会被掐断，边下边播靠不住。
    开播后后台把整章分块下进内存，下完无缝切到本地播放，并预取下一章；之后再断线也不受影响。 */
@@ -331,19 +337,20 @@ function cacheAudio(ci) {
   want(ci).then(() => { if (S.book && S.ch === ci && S.mode === 'audio') want(ci + 1); });
 }
 function swapToBlob(ci) {
-  const e = AC.get(ci); if (!e || !e.blob || S.ch !== ci || S.mode !== 'audio' || audio.src.startsWith('blob:')) return;
-  const at = audio.currentTime, was = !audio.paused; e.url ||= URL.createObjectURL(e.blob);
+  const e = AC.get(ci); if (!e || !e.blob || S.ch !== ci || !S.times || audio.src.startsWith('blob:')) return;
+  if (S.mode === 'tts') { speechSynthesis.cancel(); S.ttsToken++; S.resumeAt = S.times[S.si] / 1000; S.mode = 'audio'; $('#modeTag').textContent = '🎧 高质量有声版'; } // 之前退到手机朗读，现在切回
+  const at = S.resumeAt ?? (audio.currentTime || S.times[S.si] / 1000 || 0), was = S.playing; e.url ||= URL.createObjectURL(e.blob);
   audio.src = e.url; audio.playbackRate = S.speed; resumeAfterLoad(at, was);
   audio.load();
 }
 
 /* 断线恢复：错误事件 + 卡住检测（页面在后台时浏览器常常既不报错也不继续） */
 let audioRetry = 0, lastT = -1, lastAt = Date.now();
-audio.addEventListener('playing', () => { audioRetry = 0; if (S.resumeAt != null && Math.abs(audio.currentTime - S.resumeAt) < 3) S.resumeAt = null; });
+audio.addEventListener('playing', () => { audioRetry = 0; });
 // 源加载成功后再回到原位置继续播；只留一个监听，位置只记第一次（失败的加载会把 currentTime 清零）
 function resumeAfterLoad(at, play) {
   if (audio._rs) audio.removeEventListener('loadedmetadata', audio._rs);
-  audio._rs = () => { audio.removeEventListener('loadedmetadata', audio._rs); audio._rs = null; audio.currentTime = at; if (play && S.playing) audio.play().catch(() => {}); };
+  audio._rs = () => { audio.removeEventListener('loadedmetadata', audio._rs); audio._rs = null; audio.currentTime = S.resumeAt ?? at; S.resumeAt = null; if (play && S.playing) audio.play().catch(() => {}); };
   audio.addEventListener('loadedmetadata', audio._rs);
 }
 async function recoverAudio() {
@@ -359,11 +366,21 @@ async function recoverAudio() {
   audio.load();
   return true;
 }
+let failSince = 0, retrying = false;
+audio.addEventListener('playing', () => { failSince = 0; });
 audio.addEventListener('error', async () => {
-  if (S.mode !== 'audio' || !S.book) return;
-  // 通道断了会自己换地址，耐心重试约 2 分钟再放弃；期间别急着切到手机朗读
-  if (S.bookMeta.priv && audioRetry < 24) { await sleep(Math.min(1500 * ++audioRetry, 6000)); if (await recoverAudio()) return; }
-  toast('音频加载失败，改用手机朗读'); S.mode = 'tts'; $('#modeTag').textContent = '🔈 手机自带朗读（音频不可用）'; if (S.playing) speakFrom(S.si);
+  if (S.mode !== 'audio' || !S.book || retrying) return; // 同一时间只留一个重试，否则次数会被并发耗光
+  failSince ||= Date.now();
+  // 通道断了会自己换地址，按时间重试满 2 分钟再放弃
+  if (S.bookMeta.priv && Date.now() - failSince < 120000) {
+    retrying = true; await sleep(Math.min(1500 * ++audioRetry, 6000)); retrying = false;
+    if (!audio.error || await recoverAudio()) return; // 期间已切章、退出或缓存接手
+  }
+  if (!S.book || S.mode !== 'audio') return;
+  if (S.resumeAt != null) highlight(sentenceAt(S.resumeAt * 1000)); // 从断开的那句读起
+  S.resumeAt = null; failSince = 0; audioRetry = 0;
+  toast('音频加载失败，先用手机朗读'); S.mode = 'tts'; $('#modeTag').textContent = '🔈 手机自带朗读（音频恢复后自动切回）'; if (S.playing) speakFrom(S.si);
+  cacheAudio(S.ch);
 });
 setInterval(() => {
   if (!S.playing || S.mode !== 'audio' || !S.book || audio.ended || S.reconn) { lastAt = Date.now(); return; }
@@ -423,7 +440,7 @@ function setSpeed(v) {
   if (S.mode === 'tts' && S.playing) speakFrom(S.si);
 }
 function skip(sec) {
-  if (S.mode === 'audio') audio.currentTime = Math.max(0, Math.min(audio.duration || 1e9, audio.currentTime + sec));
+  if (S.mode === 'audio') seekAudio(Math.max(0, Math.min(audio.duration || S.dur || 1e9, (S.resumeAt ?? audio.currentTime) + sec)));
   else seekSentence(S.si + (sec > 0 ? 3 : -3));
 }
 
@@ -520,7 +537,7 @@ function bind() {
   $('#sheetMask').onclick = closeSheets; $$('[data-close]').forEach(b => (b.onclick = closeSheets));
   const seek = $('#seek');
   seek.oninput = () => {
-    if (S.mode === 'audio' && audio.duration) { audio.currentTime = seek.value / 1000 * audio.duration; setProg(+seek.value); $('#tCur').textContent = fmt(audio.currentTime); }
+    const du = audio.duration || S.dur; if (S.mode === 'audio' && du) { const t = seek.value / 1000 * du; seekAudio(t); setProg(+seek.value); $('#tCur').textContent = fmt(t); }
     else if (S.mode === 'tts') seekSentence(Math.floor(seek.value / 1000 * (S.flat.length - 1)));
   };
   $('#btnSpeed').onclick = () => { const g = $('#speedList'); g.innerHTML = ''; SPEEDS.forEach(v => { const b = document.createElement('button'); b.textContent = v + 'x'; if (v === S.speed) b.className = 'on'; b.onclick = () => { setSpeed(v); closeSheets(); }; g.appendChild(b); }); openSheet('#sheetSpeed'); };
