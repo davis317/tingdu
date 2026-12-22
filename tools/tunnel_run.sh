@@ -34,6 +34,7 @@ open_tunnel() {  # $1 = 主机  $2 = 类型；能访问才算成功
   ssh -n -o StrictHostKeyChecking=no -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes \
       -R 80:127.0.0.1:8765 "$1" > "$L" 2>&1 &
   NEW=$!
+  sudo -n renice -n -5 -p "$NEW" >/dev/null 2>&1  # 机器被别的任务占满时，别让隧道进程被饿死
   for _ in $(seq 1 15); do
     sleep 2; alive "$NEW" || break
     U=$(url_in "$L"); [ -n "$U" ] && reachable "$U" && {
